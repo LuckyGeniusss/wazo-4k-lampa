@@ -109,9 +109,17 @@ function input(title,defaultValue,done){
 }
 let playing=null;
 let guideChannelIds=[]; // current visible, verified TV page, not all catalog entries
-async function playNext(){
-    if(!playing || playing.switching)return;
-    const state=playing;
+let playbackGeneration=0;
+function retryPlayback(state,delay){
+    if(playing!==state || state.retryPending)return;
+    state.retryPending=true;
+    setTimeout(()=>{
+        state.retryPending=false;
+        if(playing===state && !state.switching)playNext(state);
+    },delay);
+}
+async function playNext(state=playing){
+    if(!state || playing!==state || state.switching)return;
     const item=state.candidates.shift();
     if(!item){note('Доступные источники закончились. Выберите другой канал.');playing=null;return;}
     state.switching=true;
@@ -143,23 +151,29 @@ async function playNext(){
         if(playlist.length>1 && typeof L.Player.playlist==='function'){
             L.Player.playlist(playlist);
         }
-        L.Player.play(playerItem);
+        state.launching=true;
+        try{L.Player.play(playerItem);}finally{state.launching=false;}
     }catch(e){
-        state.switching=false;
         if(playing===state) {
             note('Ошибка источника, переключаемся на запасной');
-            setTimeout(playNext,650);
+            retryPlayback(state,650);
         }
-        return;
+    }finally{
+        state.switching=false;
     }
-    setTimeout(()=>{if(playing===state)state.switching=false;},1200);
 }
 async function beginPlayback(channelId,preferredStreamId){
+    const generation=++playbackGeneration;
+    playing=null; // invalidate pending requests and timers of the previous channel
     const d=await req('/v1/tv/channels/'+channelId+'/streams');
-    // HTTP streams first, then AceStream via Wazo's authenticated bridge.
-    const candidates=d.streams.filter(s=>!s.manual_status && (s.kind==='http'||s.kind==='ace'));
-    if(!candidates.length)throw Error('Нет доступных видеоисточников');
-    if(preferredStreamId)candidates.sort((a,b)=>Number(b.id===preferredStreamId)-Number(a.id===preferredStreamId));
+    if(generation!==playbackGeneration)return;
+    const incompatible=new Set(['mpeg2video','mpeg1video','vc1']);
+    const preferred=s=>preferredStreamId!=null && Number(s.id)===Number(preferredStreamId);
+    // Keep an explicitly selected source, but skip known incompatible codecs in automatic fallback.
+    const candidates=d.streams.filter(s=>!s.manual_status && (s.kind==='http'||s.kind==='ace')
+        && (preferred(s)||!incompatible.has(String(s.video_codec||'').toLowerCase())));
+    if(!candidates.length)throw Error('Нет совместимых видеоисточников');
+    if(preferredStreamId!=null)candidates.sort((a,b)=>Number(preferred(b))-Number(preferred(a)));
     let channelPlaylist=[];
     const ids=guideChannelIds.includes(Number(channelId))
         ?guideChannelIds.slice(0,36):[Number(channelId)];
@@ -168,25 +182,30 @@ async function beginPlayback(channelId,preferredStreamId){
             const result=await req('/v1/tv/playlist?ids='+encodeURIComponent(ids.join(',')));
             channelPlaylist=Array.isArray(result.items)?result.items:[];
         }catch(_){
-            // Failure of the batch request must never break single-channel playback.
             channelPlaylist=[];
         }
     }
-    playing={channelId,candidates:candidates.slice(0,8),switching:false,lastSource:'',channelPlaylist};
-    await playNext();
+    if(generation!==playbackGeneration)return;
+    playing={channelId,candidates:candidates.slice(0,8),switching:false,launching:false,
+        retryPending:false,lastSource:'',channelPlaylist};
+    await playNext(playing);
 }
 function monitorPlayback(){
     if(L.PlayerVideo&&L.PlayerVideo.listener){
         L.PlayerVideo.listener.follow('error',function(e){
-            if(!playing || playing.switching || !e || !e.fatal)return;
-            if(!playing.candidates.length){playing=null;return;}
+            const state=playing;
+            if(!state || !e || !e.fatal || (state.switching&&!state.launching))return;
+            if(state.retryPending)return;
             note('Источник недоступен. Пробую запасной…');
-            setTimeout(()=>{if(playing&&!playing.switching)playNext();},900);
+            retryPlayback(state,900);
         });
     }
     if(L.Player&&L.Player.listener){
         L.Player.listener.follow('close',function(){
-            if(playing && !playing.switching)playing=null;
+            // The player can close its old instance synchronously during launch.
+            if(playing&&playing.launching)return;
+            ++playbackGeneration;
+            playing=null;
         });
     }
 }
