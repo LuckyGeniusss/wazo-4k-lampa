@@ -36,9 +36,36 @@ async function req(path,method,data,needToken=true){
     try{
       const r=await fetch(url()+path,{method:method||'GET',headers,body:data?JSON.stringify(data):undefined,signal:c.signal});
       let j={};try{j=await r.json();}catch(_){}
-      if(!r.ok)throw Error(j.detail||'Ошибка API: '+r.status);
+      if(!r.ok){const error=Error(j.detail||'Ошибка API: '+r.status);error.status=r.status;throw error;}
       return j;
     }finally{clearTimeout(timer);}
+}
+// Review candidate metadata separately; never offer playback or provider access.
+async function openCandidateReview(section='all',page=0,listing=false){
+    try{
+        const result=await req('/v1/tv/source-review?'+new URLSearchParams({section,limit:'24',offset:String(page*24)}));
+        const titles={'all':'Все кандидаты'};
+        const groups=Object.entries(result.groups||{});
+        const options=section==='all' && !listing
+            ? groups.map(([name,count])=>({title:esc(name)+' · '+Number(count),group:name}))
+            : [{title:'← Все разделы',group:'all'}];
+        if(section==='all' && !listing){
+            options.push({title:'Полный список · '+Number(result.count),group:'all',page:0,listing:true});
+        }else{
+            (result.items||[]).forEach(item=>options.push({
+                title:esc(item.title)+' · '+esc(item.country||'XX')+' / '+esc(item.language_hint||'und'),
+                review:item
+            }));
+            if(page>0)options.push({title:'← Предыдущая страница',group:section,page:page-1,listing:true});
+            if((page+1)*24<result.count)options.push({title:'Следующая страница →',group:section,page:page+1,listing:true});
+        }
+        L.Select.show({title:'Источники на подтверждение · не эфир',items:options,onSelect:x=>{
+            if(x.review){
+                note('ID '+x.review.id+' · '+(x.review.identity_evidence==='existing_exact_tvg_id'?'Идентификатор совпал, озвучка не подтверждена':'Нужно уточнить канал')+' · источник не подключён');
+                openCandidateReview(section,page,true);
+            }else if(x.group)openCandidateReview(x.group,Number(x.page||0),!!x.listing);
+        },onBack:()=>{try{L.Controller.toggle('content');}catch(_){}}});
+    }catch(e){note(e.message||String(e));}
 }
 const CSS=`
 .wazotv-brand{background:linear-gradient(120deg,#124d65,#136c86 55%,#37469c)!important;
@@ -108,7 +135,109 @@ function input(title,defaultValue,done){
     });
 }
 let playing=null;
-let guideChannelIds=[]; // current visible, verified TV page, not all catalog entries
+// A page-scoped, memory-only native playlist. Never cache /play responses.
+const GUIDE_PLAYLIST_TTL=10000, GUIDE_PLAYLIST_REFRESH=7000;
+let guidePage=null;
+function pageIdentity(p){
+    return p && guidePage===p && p.owner===token() && p.origin===url();
+}
+function cancelGuideTimer(p){
+    if(p&&p.timer!==null){clearTimeout(p.timer);p.timer=null;}
+}
+function clearGuidePlaylist(panel){
+    if(panel!==undefined&&guidePage&&guidePage.panel!==panel)return;
+    cancelGuideTimer(guidePage);
+    if(guidePage)guidePage.snapshot=null;
+    guidePage=null;
+}
+function suspendGuidePlaylist(panel){
+    if(guidePage&&(panel===undefined||guidePage.panel===panel)){
+        guidePage.paused=true;cancelGuideTimer(guidePage);
+    }
+}
+function scheduleGuideRefresh(p,delay){
+    cancelGuideTimer(p);
+    if(!pageIdentity(p)||p.paused||p.denied)return;
+    p.timer=setTimeout(()=>{p.timer=null;refreshGuidePlaylist(p);},Math.max(0,delay));
+}
+function safePlaylistRow(x){
+    return x && Number.isSafeInteger(Number(x.id)) && Number(x.id)>0 &&
+        /^https?:\/\//i.test(String(x.url||'')) && !/pluto/i.test(String(x.url||'')+' '+String(x.title||''));
+}
+function refreshGuidePlaylist(p=guidePage){
+    if(!pageIdentity(p)||p.paused||p.pending||p.denied||p.ids.length<2)return;
+    cancelGuideTimer(p);
+    p.pending=true;
+    const started=Date.now();
+    req('/v1/tv/playlist?ids='+encodeURIComponent(p.ids.join(','))+'&audio_scope='+encodeURIComponent(p.scope))
+        .then(result=>{
+            if(!pageIdentity(p))return;
+            const elapsed=Date.now()-started;
+            const byId=new Map();
+            for(const x of (Array.isArray(result.items)?result.items:[])){
+                if(safePlaylistRow(x)&&p.ids.includes(Number(x.id))&&!byId.has(Number(x.id)))
+                    byId.set(Number(x.id),{id:Number(x.id),title:String(x.title||'TV'),url:String(x.url)});
+            }
+            // Preserve visible page order rather than trusting response order.
+            p.snapshot=elapsed<GUIDE_PLAYLIST_TTL?{
+                expires:started+GUIDE_PLAYLIST_TTL,items:p.ids.filter(id=>byId.has(id)).map(id=>byId.get(id))
+            }:null;
+            p.failures=0;
+        }).catch(error=>{
+            if(!pageIdentity(p))return;
+            // A denied session must not be retried automatically.
+            p.denied=error.status===401||error.status===403;
+            p.snapshot=null;p.failures=Math.min(p.failures+1,3);
+        }).finally(()=>{
+            p.pending=false;
+            if(!pageIdentity(p)||p.paused)return;
+            const delay=p.failures?Math.min(30000,5000*2**(p.failures-1)):
+                Math.max(1000,GUIDE_PLAYLIST_REFRESH-(Date.now()-started));
+            scheduleGuideRefresh(p,delay);
+        });
+}
+function resumeGuidePlaylist(panel){
+    const p=guidePage;
+    if(!p||(panel!==undefined&&p.panel!==panel))return false;
+    if(!pageIdentity(p)){clearGuidePlaylist(panel);return false;}
+    if(!p.paused)return true;
+    p.paused=false;
+    if(p.pending)return true;
+    if(!p.snapshot||p.snapshot.expires<=Date.now()){p.snapshot=null;refreshGuidePlaylist(p);}
+    else scheduleGuideRefresh(p,Math.max(0,p.snapshot.expires-Date.now()-(GUIDE_PLAYLIST_TTL-GUIDE_PLAYLIST_REFRESH)));
+    return true;
+}
+function prefetchGuidePlaylist(items,visible=true,panel=null){
+    if(!visible)return; // late response from a hidden panel cannot replace the active page
+    clearGuidePlaylist();
+    const eligible=items.filter(x=>!x.review_stream_id&&x.media_type!=='radio'&&
+        Number(x.verified_streams||0)>0&&Number.isSafeInteger(Number(x.id))&&Number(x.id)>0).slice(0,36);
+    const ids=Array.from(new Set(eligible.map(x=>Number(x.id))));
+    const scopes=new Set(eligible.map(x=>x.audio_scope||'all'));
+    if(ids.length<2||scopes.size!==1||!token())return;
+    guidePage={ids,scope:eligible[0].audio_scope||'all',owner:token(),origin:url(),panel,
+        paused:false,pending:false,denied:false,timer:null,snapshot:null,failures:0};
+    refreshGuidePlaylist(guidePage);
+}
+function nativeChannelList(state,current){
+    const p=state.page;
+    // Read the latest completed prefetch at launch, not at click. A slow
+    // optional request can finish during /play, but is never awaited.
+    if(state.reviewId||!pageIdentity(p)||p.scope!==state.audioScope||!p.ids.includes(current.id)||
+        !p.snapshot||p.snapshot.expires<=Date.now())return [current];
+    const byId=new Map(p.snapshot.items.map(x=>[x.id,x]));
+    byId.set(current.id,current); // authoritative /play result replaces stale variant
+    const used=new Set([current.url]);
+    const ordered=[];
+    for(const id of p.ids){
+        const row=byId.get(id);
+        if(!row)continue;
+        if(id===current.id){ordered.push(current);continue;}
+        if(!safePlaylistRow(row)||used.has(row.url))continue;
+        used.add(row.url);ordered.push(row);
+    }
+    return ordered;
+}
 let playbackGeneration=0;
 function retryPlayback(state,delay){
     if(playing!==state || state.retryPending)return;
@@ -118,22 +247,85 @@ function retryPlayback(state,delay){
         if(playing===state && !state.switching)playNext(state);
     },delay);
 }
+async function playRadioNext(state){
+    if(playing!==state || state.switching)return;
+    if(state.attempts>=2){playing=null;note('Радио: доступные источники закончились');return;}
+    state.switching=true;state.attempts++;
+    try{
+        const suffix=state.lastStream?'?exclude_stream_id='+encodeURIComponent(state.lastStream):'';
+        const d=await req('/v1/tv/channels/'+state.channelId+'/play'+suffix);
+        if(playing!==state)return;
+        if(d.media_type!=='radio'||!/^https?:\/\//i.test(String(d.url||''))||!Number(d.stream_id))
+            throw Error('Нет проверенного аудиопотока');
+        if(Number(d.stream_id)===state.lastStream)throw Error('Повтор источника');
+        state.lastStream=Number(d.stream_id);
+        state.lastSource=d.source;
+        const item={url:d.url,title:d.title,source:'Wazo TV · Радио · '+d.source,
+            iptv:true,need_check_live_stream:false};
+        // Audio has no video frames. Do not send it to the TV preview API.
+        if(typeof L.Player.playlist==='function')L.Player.playlist([item]);
+        state.launching=true;
+        try{L.Player.play(item);}finally{state.launching=false;}
+    }catch(e){
+        if(playing===state){
+            if(state.lastStream&&state.attempts<2)retryPlayback(state,650);
+            else{playing=null;note(e.message||'Радио недоступно');}
+        }
+    }finally{state.switching=false;}
+}
+async function beginRadio(channelId){
+    ++playbackGeneration;
+    playing={radio:true,channelId:Number(channelId),attempts:0,lastStream:0,
+        switching:false,launching:false,retryPending:false,lastSource:''};
+    await playRadioNext(playing);
+}
 async function playNext(state=playing){
     if(!state || playing!==state || state.switching)return;
-    const item=state.candidates.shift();
-    if(!item){note('Доступные источники закончились. Выберите другой канал.');playing=null;return;}
+    if(state.radio)return playRadioNext(state);
+    if(state.owner!==token()||state.origin!==url()||
+        (!state.attempts&&state.page&&state.page!==guidePage)){
+        playing=null;return;
+    }
+    if(state.attempts>=8 || (state.reviewId&&state.attempts)){
+        playing=null;note('Доступные источники закончились. Выберите другой канал.');return;
+    }
     state.switching=true;
     try{
-        const d=await req('/v1/tv/channels/'+state.channelId+'/play?stream_id='+item.id);
+        let selected=null;
+        if(!state.attempts){
+            selected=state.reviewId||state.preferred||null;
+        }else{
+            // The first attempt is one /play call. Fetch reserve choices only
+            // after a failure, using the original strict language scope.
+            if(state.candidates===null){
+                const result=await req('/v1/tv/channels/'+state.channelId+'/streams?audio_scope='+encodeURIComponent(state.audioScope));
+                if(playing!==state)return;
+                const incompatible=new Set(['mpeg2video','mpeg1video','vc1']);
+                state.candidates=(result.streams||[]).filter(s=>!s.manual_status&&
+                    (s.kind==='http'||s.kind==='ace')&&!incompatible.has(String(s.video_codec||'').toLowerCase()));
+            }
+            const next=state.candidates.find(s=>!state.attempted.has(Number(s.id)));
+            if(!next){playing=null;note('Доступные источники закончились. Выберите другой канал.');return;}
+            selected=Number(next.id);
+        }
+        state.attempts++;
+        if(selected)state.attempted.add(Number(selected));
+        const params=new URLSearchParams({audio_scope:state.audioScope});
+        if(selected)params.set('stream_id',String(selected));
+        if(state.lastStream)params.set('exclude_stream_id',String(state.lastStream));
+        const d=await req('/v1/tv/channels/'+state.channelId+'/play?'+params.toString());
         if(playing!==state)return;
+        if(state.owner!==token()||state.origin!==url()||
+            (state.attempts===1&&state.page&&state.page!==guidePage)){
+            playing=null;return;
+        }
+        if(!d.url||!/^https?:\/\//i.test(String(d.url))||!Number(d.stream_id))
+            throw Error('Нет доступного видеоисточника');
+        state.lastStream=Number(d.stream_id);
+        state.attempted.add(state.lastStream);
         state.lastSource=d.source;
         const current={id:Number(state.channelId),title:d.title,url:d.url};
-        let list=(state.channelPlaylist||[]).map(x=>({
-            id:Number(x.id),title:String(x.title||'TV'),url:String(x.url||'')
-        })).filter(x=>/^https?:\/\//.test(x.url));
-        const matched=list.findIndex(x=>x.id===current.id);
-        if(matched>=0)list[matched]=current;
-        else list.unshift(current);
+        const list=nativeChannelList(state,current);
         const playerItem={
             url:d.url,title:d.title,source:'Wazo TV · '+d.source,
             iptv:true,need_check_live_stream:true
@@ -148,46 +340,31 @@ async function playNext(state=playing){
         if(playlist.length>1)playerItem.playlist=playlist; // native Android intent
         // Set Lampa's playlist BEFORE play(): Android may launch ViMu
         // synchronously and snapshot the list before play() returns.
-        if(playlist.length>1 && typeof L.Player.playlist==='function'){
+        if(typeof L.Player.playlist==='function'){
             L.Player.playlist(playlist);
         }
+        if(pageIdentity(state.page))suspendGuidePlaylist(state.page.panel);
         state.launching=true;
         try{L.Player.play(playerItem);}finally{state.launching=false;}
     }catch(e){
-        if(playing===state) {
-            note('Ошибка источника, переключаемся на запасной');
-            retryPlayback(state,650);
+        if(playing===state){
+            // A failed reserve-list request must not create an endless loop.
+            if(state.reviewId||state.attempts>=8||state.candidates===null&&state.attempts>0&&state.loadingReserveFailed){
+                playing=null;note(e.message||'Нет доступного источника');
+            }else{
+                if(state.candidates===null&&state.attempts>0)state.loadingReserveFailed=true;
+                note('Ошибка источника, переключаемся на запасной');
+                retryPlayback(state,650);
+            }
         }
-    }finally{
-        state.switching=false;
-    }
+    }finally{state.switching=false;}
 }
-async function beginPlayback(channelId,preferredStreamId){
-    const generation=++playbackGeneration;
-    playing=null; // invalidate pending requests and timers of the previous channel
-    const d=await req('/v1/tv/channels/'+channelId+'/streams');
-    if(generation!==playbackGeneration)return;
-    const incompatible=new Set(['mpeg2video','mpeg1video','vc1']);
-    const preferred=s=>preferredStreamId!=null && Number(s.id)===Number(preferredStreamId);
-    // Keep an explicitly selected source, but skip known incompatible codecs in automatic fallback.
-    const candidates=d.streams.filter(s=>!s.manual_status && (s.kind==='http'||s.kind==='ace')
-        && (preferred(s)||!incompatible.has(String(s.video_codec||'').toLowerCase())));
-    if(!candidates.length)throw Error('Нет совместимых видеоисточников');
-    if(preferredStreamId!=null)candidates.sort((a,b)=>Number(preferred(b))-Number(preferred(a)));
-    let channelPlaylist=[];
-    const ids=guideChannelIds.includes(Number(channelId))
-        ?guideChannelIds.slice(0,36):[Number(channelId)];
-    if(ids.length>1){
-        try{
-            const result=await req('/v1/tv/playlist?ids='+encodeURIComponent(ids.join(',')));
-            channelPlaylist=Array.isArray(result.items)?result.items:[];
-        }catch(_){
-            channelPlaylist=[];
-        }
-    }
-    if(generation!==playbackGeneration)return;
-    playing={channelId,candidates:candidates.slice(0,8),switching:false,launching:false,
-        retryPending:false,lastSource:'',channelPlaylist};
+async function beginPlayback(channelId,preferredStreamId,reviewId,audioScope='all'){
+    ++playbackGeneration;
+    playing={channelId:Number(channelId),preferred:preferredStreamId,reviewId,
+        attempts:0,attempted:new Set(),candidates:null,lastStream:0,
+        switching:false,launching:false,retryPending:false,lastSource:'',
+        loadingReserveFailed:false,page:guidePage,owner:token(),origin:url(),audioScope};
     await playNext(playing);
 }
 function monitorPlayback(){
@@ -204,10 +381,89 @@ function monitorPlayback(){
         L.Player.listener.follow('close',function(){
             // The player can close its old instance synchronously during launch.
             if(playing&&playing.launching)return;
+            const previous=playing;
             ++playbackGeneration;
             playing=null;
+            if(previous&&previous.page===guidePage)resumeGuidePlaylist();
         });
     }
+}
+function openRadio(){
+    if(!token()){L.Activity.push({url:'',title:'Привязка WAZO TV',component:'wazotv',page:1});return;}
+    L.Activity.push({url:'',title:'WAZO TV • Радио',component:'wazoradio',page:1});
+}
+function RadioPanel(){
+    const root=$('<div style="padding:1em 2%"></div>');
+    const status=$('<div style="padding:.8em;color:#cad6e7"></div>');
+    const scroll=new L.Scroll({mask:true,over:true});
+    const list=$('<div style="padding-bottom:3em"></div>');
+    const title=$('<div class="wazotv-header"></div>').text('WAZO TV • Радио');
+    root.append(title,status,scroll.render(true));scroll.append(list);
+    let stations=[],region='all',query='',onlyWorking=true,activeRow=null,generation=0,destroyed=false;
+    function focus(){
+        if(destroyed)return;
+        L.Controller.collectionSet(scroll.render(true),root);
+        L.Controller.collectionFocus(activeRow||false,scroll.render(true));
+    }
+    function add(label,fn){
+        const row=$('<div class="selector wazotv-item"></div>').text(label);
+        row.on('hover:enter',fn).on('hover:focus',e=>{activeRow=e.target;scroll.update(row,true);});
+        list.append(row);return row;
+    }
+    function render(){
+        if(destroyed)return;
+        list.empty();activeRow=null;
+        const choices=[['all','Все'],['UA','Украина'],['RU','Россия'],['IE','Ирландия'],['GB','Великобритания'],['ru','Русскоязычные'],['uk','Украиноязычные']];
+        add('← Эфирное телевидение',()=>L.Activity.backward());
+        add('Регион / язык: '+(choices.find(x=>x[0]===region)||choices[0])[1],()=>{
+            L.Select.show({title:'Радиостанции',items:choices.map(x=>({value:x[0],title:x[1]})),onSelect:x=>{region=x.value;render();L.Controller.toggle('content');},onBack:()=>L.Controller.toggle('content')});
+        });
+        add('Поиск: '+(query||'все станции'),()=>input('Название радиостанции',query,v=>{query=v;render();L.Controller.toggle('content');}));
+        add('Только работающие: '+(onlyWorking?'ДА':'НЕТ'),()=>{onlyWorking=!onlyWorking;render();});
+        add('Обновить список',load);
+        const needle=query.toLocaleLowerCase();
+        const items=stations.filter(x=>(region==='all'||x.country===region||(region==='GB'&&x.country==='UK')||x.language===region)
+            &&(!onlyWorking||x.available)&&String(x.name||'').toLocaleLowerCase().includes(needle));
+        status.text('Станций: '+items.length+' · доступно: '+items.filter(x=>x.available).length);
+        if(!items.length)list.append($('<div class="wazotv-detail"></div>').text('Нет радиостанций для выбранного фильтра'));
+        items.forEach(item=>{
+            const row=add('',()=>item.available?beginRadio(item.id):note('Аудиопоток пока не подтверждён')).addClass('wazotv-ch-row');
+            const logo=$('<div class="wazotv-ch-logo"></div>').text('♫');
+            if(/^https:\/\//i.test(item.logo||'')){
+                const img=$('<img alt="">').attr('src',item.logo).on('error',()=>logo.empty().text('♫'));
+                logo.empty().append(img);
+            }
+            const details=$('<div style="flex:1;min-width:0"></div>').append(
+                $('<div class="wazotv-ch-title"></div>').text(item.name),
+                $('<div class="wazotv-detail"></div>').text([item.country,item.language==='und'?'':item.language,'Радио'].filter(Boolean).join(' · ')));
+            row.append(logo,details,$('<div class="wazotv-ch-mark"></div>').toggleClass('wazotv-ch-mark--ok',!!item.available).text(item.available?'● звук проверен':'○ недоступно'));
+        });
+        focus();
+    }
+    async function load(){
+        const current=++generation;
+        status.text('Загружаю радиостанции…');
+        try{
+            const data=await req('/v1/radio/stations');
+            if(destroyed||current!==generation)return;
+            stations=Array.isArray(data.items)?data.items:[];
+            render();
+        }catch(e){if(!destroyed&&current===generation){render();status.text('Не удалось получить радиокаталог');note(e.message||String(e));}}
+    }
+    this.create=()=>root;this.render=()=>root;
+    this.start=()=>{
+        L.Controller.add('content',{
+            toggle:focus,
+            up:()=>{if(window.Navigator&&Navigator.canmove('up'))Navigator.move('up');},
+            down:()=>{if(window.Navigator)Navigator.move('down');},
+            right:()=>{if(window.Navigator)Navigator.move('right');},
+            left:()=>{if(window.Navigator&&Navigator.canmove('left'))Navigator.move('left');else L.Controller.toggle('menu');},
+            back:()=>L.Activity.backward()
+        });
+        L.Controller.toggle('content');load();
+    };
+    this.pause=()=>{};this.stop=()=>{};this.empty=()=>{};
+    this.destroy=()=>{destroyed=true;++generation;scroll.destroy();root.remove();};
 }
 function Panel(){
     const self=this,root=$('<div style="padding:1em 2%"></div>');
@@ -219,14 +475,21 @@ function Panel(){
     const scroll=new L.Scroll({mask:true,over:true});
     const list=$('<div style="padding-bottom:3em"></div>');
     root.append(heading,status,scroll.render(true));scroll.append(list);
-    let activeRow=null, page=0, cat='Рабочие',lang='all',query='',onlyWorking=true;
+    let activeRow=null, page=0, cat='Рабочие',lang='all',query='',onlyWorking=true,
+        panelGeneration=0,panelVisible=true,panelDestroyed=false,panelItems=[],panelContext=null;
+    const playlistOwner={};
+    function resumePanelPlaylist(){
+        if(!resumeGuidePlaylist(playlistOwner)&&panelItems.length&&panelContext&&
+            panelContext.owner===token()&&panelContext.origin===url())
+            prefetchGuidePlaylist(panelItems,true,playlistOwner);
+    }
     const LANGS=[['Все языки','all'],['Українська','uk'],['Русский','ru'],['English','en'],['Gaeilge','ga'],['Deutsch','de'],['Italiano','it'],['Español','es'],['Português','pt'],['Français','fr'],['Türkçe','tr'],['Nederlands','nl'],['Polski','pl'],['中文','zh'],['日本語','ja'],['한국어','ko'],['Română','ro'],['Svenska','sv'],['Язык не определён','und']];
     const CATS=[
        ['Рабочие','✓','Проверенные потоки'],
        ['Украинские','UA','Українські телеканали'],
-       ['Ирландские','IE','Телеканалы Ирландии'],
-       ['Киноканалы','▶','Кино по расписанию / эфир'],
-       ['Сериальные каналы','S','Сериалы в эфире'],
+       ['Ирландские','IE','Телеканалы Ирландии'],['Британские','GB','Телеканалы Великобритании'],['Англоязычные','EN','Английский и Gaeilge'],['Другие языки','🌐','Дополнительные языки'],['Подборка эфира','TV','Проверенные эфиры'],['На проверку языка','♫','Проверить язык конкретного потока'],
+       ['Киноканалы','▶','Кино на русском и украинском'],
+       ['Сериальные каналы','S','Сериалы на русском и украинском'],
        ['Детские','K','Мультфильмы и детское ТВ'],
        ['Спорт','S','Спортивные трансляции'],
        ['Новости','N','Информационные каналы'],
@@ -297,6 +560,7 @@ function Panel(){
     function clear(text){list.empty();status.text(text||'');activeRow=null;}
     function fail(err){note(err.message||String(err));}
     function pairing(){
+        ++panelGeneration;panelItems=[];panelContext=null;clearGuidePlaylist();
         clear('Подключите устройство через Telegram: @Wazo4KBot');
         add('Адрес API: '+url(),'Изменить при необходимости',()=>input('HTTPS адрес Wazo 4K',url(),function(v){
             if(!safeUrl(v))return note('Введите HTTPS адрес'); L.Storage.set(API_KEY,v);pairing();
@@ -322,6 +586,7 @@ function Panel(){
           onSelect:chosen=>{lang=chosen.value;page=0;next();},onBack:()=>{}});
     }
     async function home(){
+        const current=++panelGeneration;panelItems=[];panelContext=null;clearGuidePlaylist();
         if(!token())return pairing();
         clear('Независимый каталог телеканалов WAZO TV');
         metrics([['ТВ 24/7','Линейное телевидение'],['HD / 4K','Качество зависит от трансляции'],
@@ -329,8 +594,10 @@ function Panel(){
         section('Эфирное телевидение');
         const grid=$('<div class="wazotv-grid"></div>');list.append(grid);
         CATS.forEach(c=>tile(c[0],c[1],c[2],()=>{
-            cat=c[0];page=0;query='';onlyWorking=true;channels();
+            cat=c[0];page=0;query='';lang='all';onlyWorking=true;channels();
         },grid));
+        tile('Радио','♫','Проверенные радиостанции',openRadio,grid);
+        tile('На подтверждение источника','?','Кандидаты, пока не эфир',()=>openCandidateReview(),grid);
         section('Поиск и фильтры');
         add('Поиск телеканала','Название, регион или язык',()=>{
             cat='Все';input('Поиск телеканала',query,v=>{query=v;page=0;channels();});
@@ -343,9 +610,10 @@ function Panel(){
         });
         try{
             const summary=await req('/v1/tv/summary');
+            if(panelDestroyed||current!==panelGeneration)return;
             status.text('Каталог: '+summary.total.channels+' каналов / '+summary.total.streams+
                 ' потоков / '+summary.total.alternatives+' каналов с запасными вариантами');
-        }catch(e){status.text('Каталог доступен после подключения к серверу');}
+        }catch(e){if(panelDestroyed||current!==panelGeneration)return;status.text('Каталог доступен после подключения к серверу');}
         section('Устройство');
         add('Сброс привязки на этом телевизоре','Не влияет на другие устройства',()=>{
             L.Select.show({title:'Удалить доступ на этом телевизоре?',
@@ -354,6 +622,8 @@ function Panel(){
         });
     }
     async function channels(){
+        const current=++panelGeneration;panelItems=[];panelContext=null;clearGuidePlaylist();
+        const context={owner:token(),origin:url()};
         clear(cat+' · '+(LANGS.find(x=>x[1]===lang)||LANGS[0])[0]+' · стр. '+(page+1));
         add('← Категории WAZO TV','Вернуться на главный экран',home);
         add('Только проверенные: '+(onlyWorking?'ДА':'НЕТ'),
@@ -367,25 +637,30 @@ function Panel(){
         try{
             const path='/v1/tv/channels?'+new URLSearchParams({
                 category:cat,language:lang,q:query,working_only:String(onlyWorking),
-                limit:'60',offset:String(page*60)
+                limit:'36',offset:String(page*36)
             });
             const result=await req(path);
+            if(panelDestroyed||current!==panelGeneration||context.owner!==token()||context.origin!==url())return;
+            panelItems=result.items||[];panelContext=context;
+            prefetchGuidePlaylist(panelItems,panelVisible,playlistOwner);
             status.text('Раздел '+cat+' · найдено '+result.count+' · страница '+(page+1));
             if(!result.items.length)
                 add('Пока нет подтверждённых каналов',
                     'Отключите фильтр «Только проверенные» для просмотра всего каталога',
                     ()=>{onlyWorking=false;page=0;channels();});
-            result.items.forEach(item=>channelRow(item,()=>showChannel(item)));
-            if((page+1)*60<result.count)add('Далее →','Следующие 60 каналов',()=>{page++;channels();});
-            if(page>0)add('← Назад','Предыдущие 60 каналов',()=>{page--;channels();});
-        }catch(err){fail(err);add('Повторить запрос','',channels);}
+            result.items.forEach(item=>channelRow(item,()=>item.review_stream_id?beginPlayback(item.id,null,item.review_stream_id,item.audio_scope||'all').catch(fail):showChannel(item)));
+            if((page+1)*36<result.count)add('Далее →','Следующие 36 каналов',()=>{page++;channels();});
+            if(page>0)add('← Назад','Предыдущие 36 каналов',()=>{page--;channels();});
+        }catch(err){if(!panelDestroyed&&current===panelGeneration){fail(err);add('Повторить запрос','',channels);}}
     }
     async function showChannel(item){
+        const current=++panelGeneration;
         clear(item.name+' · выбор видеоисточника');
         add('← К списку каналов','',channels);
-        add('▶ Воспроизвести канал','Автоматический выбор более надёжного источника',()=>play(item.id));
+        add('▶ Воспроизвести канал','Автоматический выбор более надёжного источника',()=>play(item.id,null,item.audio_scope||'all'));
         try{
-            const d=await req('/v1/tv/channels/'+item.id+'/streams');
+            const d=await req('/v1/tv/channels/'+item.id+'/streams?audio_scope='+encodeURIComponent(item.audio_scope||'all'));
+            if(panelDestroyed||current!==panelGeneration)return;
             if(!d.streams.length)note('Нет доступных ссылок');
             d.streams.forEach(s=>{
                 const fault=streamError(s);
@@ -395,21 +670,22 @@ function Panel(){
                      s.healthy===true?'◐ HTTP доступен, видео не проверено':s.healthy===false?'○ ошибка':'· не проверено');
                 const actual=s.video_width&&s.video_height?s.video_width+'×'+s.video_height:s.quality_hint;
                 add(s.source_name+' · '+actual,mark+' · '+(s.kind==='ace'?'AceStream / P2P':'HTTP / HLS'),
-                    ()=>s.manual_status?note('Источник отмечен как недоступный в этом регионе'):play(item.id,s.id));
+                    ()=>s.manual_status?note('Источник отмечен как недоступный в этом регионе'):play(item.id,s.id,item.audio_scope||'all'));
             });
         }catch(e){fail(e);}
     }
-    async function play(channelId,streamId){
+    async function play(channelId,streamId,audioScope='all'){
         try{
-            await beginPlayback(channelId,streamId);
+            await beginPlayback(channelId,streamId,null,audioScope);
         }catch(e){fail(e);}
     }
     this.create=()=>root;
     this.render=()=>root;
     this.start=function(){
-        home();
+        panelVisible=true;home();
         L.Controller.add('content',{
             toggle:()=>{
+                panelVisible=true;resumePanelPlaylist();
                 L.Controller.collectionSet(scroll.render(true),root);
                 L.Controller.collectionFocus(activeRow||false,scroll.render(true));
             },
@@ -421,12 +697,20 @@ function Panel(){
         });
         L.Controller.toggle('content');
     };
-    this.stop=()=>{};this.pause=()=>{};this.destroy=()=>{scroll.destroy();root.remove();};
+    this.stop=this.pause=()=>{panelVisible=false;suspendGuidePlaylist(playlistOwner);};
+    this.destroy=()=>{panelDestroyed=true;++panelGeneration;clearGuidePlaylist(playlistOwner);scroll.destroy();root.remove();};
     this.empty=()=>{};
 }
 /* WAZO TV Guide — TV remote friendly, Lumio-inspired sidebar, live EPG and optional muted HLS preview. */
 function GuidePanel(){
     const self=this;
+    let playlistVisible=true,guideContext=null;
+    const playlistOwner={};
+    function resumePanelPlaylist(){
+        if(!resumeGuidePlaylist(playlistOwner)&&channelItems.length&&guideContext&&
+            guideContext.owner===token()&&guideContext.origin===url())
+            prefetchGuidePlaylist(channelItems,true,playlistOwner);
+    }
     const GUIDE_CSS=[
 '.wazog-root{padding:.3em 1.6% 1.2em;color:#eaf3fd;font-family:inherit}',
 '.wazog-hero{display:flex;align-items:center;gap:.85em;margin:.15em 0 1em;padding:.55em .8em;border-bottom:1px solid #2f4963}',
@@ -532,7 +816,7 @@ function GuidePanel(){
     right.append(frame,detailName,detailMeta,actions,schedule);
     layout.append(left,middle,right);root.append(head,layout);
     const cats=[
-        ['Рабочие','✓'],['Избранное','★'],['Украинские','UA'],['Ирландские','IE'],
+        ['Рабочие','✓'],['Избранное','★'],['Украинские','UA'],['Ирландские','IE'],['Британские','GB'],['Англоязычные','EN'],['Другие языки','+'],['Подборка эфира','TV'],['На проверку языка','♫'],['На подтверждение источника','?'],
         ['Киноканалы','▶'],['Сериальные каналы','S'],['Детские','K'],
         ['Новости','N'],['Спорт','S'],['Музыка','♫'],
         ['Познавательные','D'],['Развлечения','TV'],['Все','≡'],['Общие','○']
@@ -585,7 +869,7 @@ function GuidePanel(){
                 else{
                     rowNodes.forEach((row,id)=>{
                         row.find('.wazog-row-fav').remove();
-                        if(isFavourite(id))row.find('.wazog-row-flag').before($('<div class="wazog-row-fav"></div>').text('★'));
+                        if(isFavourite(Number(row.attr('data-channel-id'))))row.find('.wazog-row-flag').before($('<div class="wazog-row-fav"></div>').text('★'));
                     });
                     if(selected)actions.find('.wazog-btn').eq(3)
                         .text(isFavourite(selected.id)?'★ Убрать':'☆ Избранное');
@@ -633,7 +917,7 @@ function GuidePanel(){
         enqueueListOp({type:'set',name,id:val,present:saved});
         note(saved?'Добавлено: '+name:'Удалено из списка: '+name);
         if(name==='Избранное'){
-            const row=rowNodes.get(val);
+            const row=rowNodes.get(selected && Number(selected.id)===val?rowKey(selected):val);
             if(row){
                 row.find('.wazog-row-fav').remove();
                 if(saved)row.find('.wazog-row-flag').before($('<div class="wazog-row-fav"></div>').text('★'));
@@ -695,6 +979,7 @@ function GuidePanel(){
     let lastFrameBins=null,lastMotionAt=0,motionCount=0,frameRequestSerial=0,lastRenderedRequest=0;
     let lastSegmentKey=null,lastSegmentAt=0;
     const STALE_PREVIEW_MS=10000;
+    const rowKey=item=>item ? (item.review_stream_id ? -Number(item.review_stream_id) : Number(item.id)) : 0;
     let epg={},channelItems=[],rowNodes=new Map(), counts={};
     let destroyed=false;
     const time=t=>{try{return new Date(t).toLocaleTimeString('en-IE',{hour:'2-digit',minute:'2-digit',hour12:false});}catch(_){return '';}};
@@ -866,7 +1151,7 @@ function GuidePanel(){
         const tool=root.find('.wazog-tool.selector').toArray();
         const buttons=root.find('.wazog-btn.selector').toArray();
         const inGroup=group=>group.includes(current);
-        const selectedRow=()=>row.find(el=>Number($(el).attr('data-channel-id'))===Number(selected?.id)) || row[0];
+        const selectedRow=()=>row.find(el=>Number($(el).attr('data-row-key'))===rowKey(selected)) || row[0];
         let target=null;
         if(direction==='right'){
             if(inGroup(cat))target=selectedRow() || tool[0];
@@ -928,7 +1213,7 @@ function GuidePanel(){
         });
     }
     function updateRowEpg(item){
-        const row=rowNodes.get(item.id);
+        const row=rowNodes.get(rowKey(item));
         if(!row)return;
         const programme=nowProgramme(epg[String(item.id)]);
         row.find('.wazog-row-programme').text(programme?'Сейчас: '+programme.title:'Программа передач не найдена');
@@ -1008,8 +1293,11 @@ function GuidePanel(){
         }
     }
     async function startPreview(item,version){
-        if(destroyed || version!==selectionVersion || !selected || selected.id!==item.id)return;
+        if(destroyed || version!==selectionVersion || !selected || rowKey(selected)!==rowKey(item))return;
         stopPreview();
+        if(item.review_stream_id || item.audio_scope){
+            stateText('Нажмите Смотреть: только выбранный или подтверждённый язык');return;
+        }
         stateText('Проверяю видеопоток…');
         if(Number(item.verified_streams||0)<1){
             stateText('Источник ещё не проверен. Попробуйте полный плеер.');
@@ -1034,9 +1322,9 @@ function GuidePanel(){
     video.addEventListener('error',()=>{if(!destroyed){overlay.show();live.text('ПРЕДПРОСМОТР');overText.text('Для этого канала используйте полный плеер');}});
     function select(item,delayPreview=true){
         if(!item || destroyed)return;
-        const changed=!selected || selected.id!==item.id;
+        const changed=!selected || rowKey(selected)!==rowKey(item);
         selected=item;
-        rowNodes.forEach((node,id)=>node.toggleClass('chosen',Number(id)===Number(item.id)));
+        rowNodes.forEach((node,id)=>node.toggleClass('chosen',Number(id)===rowKey(item)));
         if(changed)selectionVersion++;
         const currentVersion=selectionVersion;
         stopPreview();
@@ -1050,21 +1338,22 @@ function GuidePanel(){
         const rightFocus=root.find('.wazog-buttons .focus').get(0);
         const previousButton=rightFocus && currentFocus()===rightFocus ? $(rightFocus).index() : -1;
         actions.empty();
-        addButton('▶ Смотреть',()=>{stopPreview();beginPlayback(item.id).catch(e=>note(e.message||String(e)));},true);
-        addButton('▷ Предпросмотр',()=>startPreview(item,selectionVersion),false);
-        addButton('Источники',()=>sources(item),false);
+        addButton('▶ Смотреть',()=>{stopPreview();beginPlayback(item.id,null,item.review_stream_id,item.audio_scope||'all').catch(e=>note(e.message||String(e)));},true);
+        if(!item.review_stream_id)addButton('▷ Предпросмотр',()=>startPreview(item,selectionVersion),false);
+        if(!item.review_stream_id)addButton('Источники',()=>sources(item),false);
         addButton(isFavourite(item.id)?'★ Убрать':'☆ Избранное',()=>toggleSaved('Избранное',item.id));
         addButton('＋ В мой список',()=>chooseListToSave(item));
         addButton('♫ Звук: выкл.',()=>togglePreviewAudio());
         if(previousButton>=0)setGuideFocus(actions.find('.wazog-btn').eq(previousButton).get(0));
         renderSchedule(item);
-        if(delayPreview){
+        if(item.review_stream_id)stateText('Нажмите Смотреть для проверки языка этого потока');
+        if(delayPreview && !item.review_stream_id){
             previewTimer=setTimeout(()=>startPreview(item,currentVersion),1900);
         }
     }
     async function sources(item){
         try{
-            const result=await req('/v1/tv/channels/'+item.id+'/streams');
+            const result=await req('/v1/tv/channels/'+item.id+'/streams?audio_scope='+encodeURIComponent(item.audio_scope||'all'));
             const choices=result.streams.filter(s=>s.kind==='http'||s.kind==='ace').map(s=>({
                 title:s.source_name+' · '+(s.video_width&&s.video_height?s.video_width+'×'+s.video_height:s.quality_hint)+
                     (s.video_ok===true?' · ✓ видео':s.video_ok===false?' · △ нет кадра':s.healthy===true?' · ◐ HTTP':' · ○ не проверен')+
@@ -1082,14 +1371,15 @@ function GuidePanel(){
                     if(selectedStream && ['mpeg2video','mpeg1video','vc1'].includes(selectedStream.video_codec)){
                         note('ViMu не поддерживает этот видеокодек. Выберите H.264 или другой источник.');return;
                     }
-                    stopPreview();beginPlayback(item.id,chosen.streamId).catch(e=>note(e.message||String(e)));
+                    stopPreview();beginPlayback(item.id,chosen.streamId,null,item.audio_scope||'all').catch(e=>note(e.message||String(e)));
                 },
                 onBack:()=>{try{L.Controller.toggle('content');}catch(_){}}});
         }catch(e){note(e.message||String(e));}
     }
     function selectCategory(cat){
+        if(cat==='На подтверждение источника'){stopPreview();openCandidateReview();return;}
         if(cat==='Избранное'){openMyList('Избранное');return;}
-        category=cat;myList='';L.Storage.set('wazog-category',cat);
+        category=cat;myList='';language='all';L.Storage.set('wazog-category',cat);
         page=0;search='';renderCategories();load();
     }
     function renderCategories(){
@@ -1114,6 +1404,7 @@ function GuidePanel(){
         function tool(id,label,fn){
             tools.append(focusable($('<div class="wazog-tool"></div>').attr('data-wazo-tool',id).text(label),fn));
         }
+        tool('radio','♫ Радио',()=>{stopPreview();openRadio();});
         tool('search','⌕ Поиск',()=>input('Найти телеканал',search,function(v){myList='';search=v;page=0;load();restoreToolFocus('search');}));
         tool('verified',onlyWorking?'✓ Проверенные':'Все источники',()=>{myList='';onlyWorking=!onlyWorking;page=0;load();restoreToolFocus('verified');});
         tool('language',language==='all'?'Языки':'Язык: '+language,()=>{
@@ -1133,6 +1424,8 @@ function GuidePanel(){
     }
     async function load(){
         const current=++generation;
+        clearGuidePlaylist();channelItems=[];guideContext=null;
+        const context={owner:token(),origin:url()};
         selectionVersion++;stopPreview();selected=null;rowNodes.clear();epg={};
         rows.empty().append($('<div class="wazog-muted"></div>').text('Загружаю каналы...'));
         pager.empty();stat.text('Категория: '+category+' · обновляю каталог');
@@ -1156,11 +1449,10 @@ function GuidePanel(){
             });
             if(myList)params.set('ids',ids.slice(0,200).join(','));
             const result=await req('/v1/tv/channels?'+params.toString());
-            if(current!==generation||destroyed)return;
+            if(current!==generation||destroyed||context.owner!==token()||context.origin!==url())return;
             let items=result.items||[];
-            channelItems=items;
-            guideChannelIds=items.filter(x=>Number(x.verified_streams||0)>0)
-                .map(x=>Number(x.id)).filter(Number.isInteger);
+            channelItems=items;guideContext=context;
+            prefetchGuidePlaylist(items,playlistVisible,playlistOwner);
             rows.empty();
             stat.text((myList?'Мой список: '+myList:category)+' · '+result.count+' каналов · страница '+(page+1));
             if(!items.length)rows.append($('<div class="wazog-muted"></div>').text('Нет каналов для выбранного фильтра'));
@@ -1187,13 +1479,13 @@ function GuidePanel(){
                     .toggleClass('wazog-row-flag--http',!Number(item.decoded_streams||0)&&Number(item.verified_streams||0)>0)
                     .toggleClass('wazog-row-flag--unknown',!Number(item.verified_streams||0))
                     .text(Number(item.decoded_streams||0)>0?'●':Number(item.verified_streams||0)>0?'◐':'○'));
-                row.attr('data-channel-id',String(item.id));
+                row.attr('data-channel-id',String(item.id)).attr('data-row-key',String(rowKey(item)));
                 focusable(row,()=>{
                     select(item,false);
                     stopPreview();
-                    beginPlayback(item.id).catch(e=>note(e.message||String(e)));
-                },()=>{if(!selected||selected.id!==item.id)select(item);});
-                rowNodes.set(item.id,row);rows.append(row);
+                    beginPlayback(item.id,null,item.review_stream_id,item.audio_scope||'all').catch(e=>note(e.message||String(e)));
+                },()=>{if(!selected||rowKey(selected)!==rowKey(item))select(item);});
+                rowNodes.set(rowKey(item),row);rows.append(row);
             });
             if(page>0)pager.append(focusable($('<div class="wazog-tool"></div>').text('← Назад'),()=>{page--;load();}));
             if((page+1)*36<result.count)pager.append(focusable($('<div class="wazog-tool"></div>').text('Далее →'),()=>{page++;load();}));
@@ -1219,6 +1511,7 @@ function GuidePanel(){
     this.create=()=>root;
     this.render=()=>root;
     this.start=function(){
+        playlistVisible=true;
         if(!token()){
             L.Activity.push({url:'',title:'Привязка WAZO TV',component:'wazotv',page:1});
             return;
@@ -1232,7 +1525,7 @@ function GuidePanel(){
             if(total>0)head.find('.wazog-muted').text('IPTV · EPG · проверены видеокадры: '+checked+' из '+total+' каналов');
         }).catch(()=>{});
         L.Controller.add('content',{
-            toggle:()=>refreshController(),
+            toggle:()=>{playlistVisible=true;resumePanelPlaylist();refreshController();},
             up:()=>guideMove('up'),
             down:()=>guideMove('down'),
             right:()=>guideMove('right'),
@@ -1241,9 +1534,8 @@ function GuidePanel(){
         });
         L.Controller.toggle('content');
     };
-    this.pause=stopPreview;
-    this.stop=stopPreview;
-    this.destroy=()=>{destroyed=true;generation++;selectionVersion++;if(listRetryTimer)clearTimeout(listRetryTimer);stopPreview();root.remove();};
+    this.pause=this.stop=()=>{playlistVisible=false;suspendGuidePlaylist(playlistOwner);stopPreview();};
+    this.destroy=()=>{clearGuidePlaylist(playlistOwner);destroyed=true;generation++;selectionVersion++;if(listRetryTimer)clearTimeout(listRetryTimer);stopPreview();root.remove();};
     this.empty=()=>{};
 }
 
@@ -1262,6 +1554,7 @@ function init(){
     $('<style id="wazotv-css"></style>').text(CSS).appendTo('head');
     window.Lampa.Component.add('wazotv',Panel);
     window.Lampa.Component.add('wazoguide',GuidePanel);
+    window.Lampa.Component.add('wazoradio',RadioPanel);
     monitorPlayback();
     L.Listener.follow('menu',function(e){if(e && e.type==='start')setTimeout(ensureMenuButton,0);});
     ensureMenuButton();
